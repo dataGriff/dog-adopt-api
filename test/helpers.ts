@@ -47,7 +47,7 @@ export async function setCoordinates(name: string, latitude: number | null, long
 export async function insertRescue(name: string, region = 'Test Region', latitude: number | null = null, longitude: number | null = null): Promise<RescueRow> {
   const now = iso(new Date());
   const row: RescueRow = {
-    id: crypto.randomUUID(), name, type: 'Full', region, website: null, phone: null, email: null, address: null, postcode: null,
+    id: crypto.randomUUID(), name, region, website: null, phone: null, email: null, address: null, postcode: null,
     charity_number: null, contact_notes: null, latitude, longitude, created_at: now, updated_at: now,
   };
   await repo().insertRescue(row);
@@ -68,6 +68,7 @@ export interface DogSpec {
   externalId?: string | null;
   birthYear?: number | null;
   birthMonth?: number | null;
+  birthDay?: number | null;
   /** When the dog's status took effect (and first/last seen). Defaults to now. */
   since?: Date;
   lastSeenAt?: Date;
@@ -89,7 +90,7 @@ export async function insertDog(rescue: RescueRow, spec: DogSpec): Promise<DogRo
     age: spec.age ?? 'Adult',
     birth_year: spec.birthYear ?? null,
     birth_month: spec.birthMonth ?? null,
-    birth_day: null,
+    birth_day: spec.birthDay ?? null,
     size: spec.size ?? 'Medium',
     gender: spec.gender ?? 'Female',
     good_with_kids: toInt(spec.goodWithKids),

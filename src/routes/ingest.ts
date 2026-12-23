@@ -13,7 +13,7 @@ import {
 } from '@dogadopt/contracts';
 import type { Env } from '../env.js';
 import { reconcile } from '../reconcile.js';
-import { Repo } from '../repo.js';
+import { ClaimLostError, Repo } from '../repo.js';
 import { parseOr400, parseOr404 } from '../validate.js';
 
 export const ingest = new Hono<{ Bindings: Env }>();
@@ -54,7 +54,7 @@ ingest.post('/v1/ingest/rescues/:rescueId/snapshots', async (c) => {
       throw new ProblemError('idempotency_conflict', { detail: `Idempotency-Key ${idempotencyKey} was already used with a different snapshot` });
     }
     if (existing.status === 'done' && existing.result) return c.json(JSON.parse(existing.result) as SnapshotResult);
-    throw new ProblemError('idempotency_conflict', { detail: `Idempotency-Key ${idempotencyKey} is still being processed; retry shortly` });
+    throw new ProblemError('snapshot_in_progress', { detail: `The snapshot with Idempotency-Key ${idempotencyKey} is still being processed; retry shortly` });
   }
 
   let result: SnapshotResult;
@@ -69,7 +69,7 @@ ingest.post('/v1/ingest/rescues/:rescueId/snapshots', async (c) => {
       newId: () => crypto.randomUUID(),
       now,
     });
-    const { rejected, failedDogIds } = await repo.applyPlan(plan, { rescueId, snapshotId, capturedAt: snapshot.capturedAt, now: now.toISOString() });
+    const { rejected, failedDogIds } = await repo.applyPlan(plan, { rescueId, snapshotId, idempotencyKey, capturedAt: snapshot.capturedAt, now: now.toISOString() });
 
     const failedCreates = plan.creates.filter((p) => failedDogIds.has(p.id)).length;
     const failedUpdates = plan.updates.filter((p) => failedDogIds.has(p.id)).length;
@@ -91,6 +91,11 @@ ingest.post('/v1/ingest/rescues/:rescueId/snapshots', async (c) => {
     events = plan.events.filter((e) => !failedDogIds.has(e.data.dogId));
     await repo.finishSnapshot(snapshotId, now.toISOString(), result);
   } catch (err) {
+    if (err instanceof ClaimLostError) {
+      // Another attempt owns the snapshot now and will record its own result.
+      console.warn(err.message);
+      throw new ProblemError('snapshot_in_progress', { detail: `The snapshot with Idempotency-Key ${idempotencyKey} was taken over by another attempt; retry shortly` });
+    }
     // Release the key so a retry with the same body re-processes instead of replaying a failure.
     await repo.failSnapshot(snapshotId);
     console.error('snapshot failed', snapshotId, err);
