@@ -36,7 +36,7 @@ test/             contract, reconcile, browse-dogs (feature), ingest-snapshot (f
 
 ```sh
 pnpm install
-cp .dev.vars.example .dev.vars        # sets FINDER_TOKEN for local ingest calls
+cp .dev.vars.example .dev.vars        # sets FINDER_TOKEN and ALLOW_FIXTURE_SNAPSHOTS for local ingest calls
 pnpm db:setup:local                   # creates the local D1, applies migrations, then the reference-data seed
 pnpm dev                              # http://localhost:8787
 ```
@@ -100,6 +100,8 @@ pnpm db:seed:remote
 - `DB`: the D1 binding. Run `wrangler d1 create dogadopt` once and paste the id.
 - `API_VERSION`, `CORS_ORIGINS` (comma separated; `*` for any).
 - `DOG_EVENTS` queue producer: commented out. Create `dogadopt-dog-events` and uncomment to emit events.
+
+- `ALLOW_FIXTURE_SNAPSHOTS`: deliberately absent. The finder's fixtures describe invented dogs, so a snapshot with `source.mode` `fixture` is refused with a 400 unless this is `true`. Set it only in `.dev.vars`, never in production.
 
 Secrets (`wrangler secret put`):
 

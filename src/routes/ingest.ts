@@ -33,6 +33,10 @@ ingest.post('/v1/ingest/rescues/:rescueId/snapshots', async (c) => {
     throw new ProblemError('validation_failed', { detail: 'Body must be JSON', errors: [{ path: '(root)', message: 'invalid JSON' }] });
   }
   const snapshot = parseOr400(IngestRescueSnapshotBody, raw, 'body');
+  // Fixtures are invented dogs. Refused unless explicitly allowed, so a missing setting is the safe one.
+  if (snapshot.source.mode === 'fixture' && c.env.ALLOW_FIXTURE_SNAPSHOTS !== 'true') {
+    throw new ProblemError('validation_failed', { detail: 'Fixture snapshots are not accepted here', errors: [{ path: 'source.mode', message: 'fixture snapshots are disabled' }] });
+  }
   // The contract accepts any UTC offset; everything stored or compared is a `Z` ISO string with millisecond precision.
   snapshot.capturedAt = new Date(snapshot.capturedAt).toISOString();
 

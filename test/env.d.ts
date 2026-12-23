@@ -5,6 +5,8 @@ declare global {
     interface Env extends AppEnv {
       TEST_MIGRATIONS: D1Migration[];
       TEST_SEED_SQL: string;
+      /** `vars` from wrangler.jsonc, as deployed, before the test overrides. */
+      TEST_DEPLOYED_VARS: Record<string, unknown>;
     }
   }
 }

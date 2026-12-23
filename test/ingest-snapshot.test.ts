@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { env } from 'cloudflare:test';
 import { IngestRescueSnapshot200Response, type DogEvent, type Problem, type SnapshotResult } from '@dogadopt/contracts';
-import { api, dogByExternalId, dogRow, fakeQueue, found, ingest, ingestOk, insertDog, iso, json, rescueByName, snapshot, daysAgo } from './helpers.js';
+import { api, dogByExternalId, dogRow, fakeQueue, found, ingest, ingestOk, insertDog, iso, json, rescueByName, snapshot, daysAgo, TOKEN } from './helpers.js';
 import type { RescueRow } from '../src/types.js';
 
 let cardiff: RescueRow;
@@ -182,6 +182,36 @@ describe('Ingesting a rescue snapshot', () => {
       expect((await json<Problem>(res)).errorCode).toBe('unauthorized');
       const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM dogs').first<{ n: number }>();
       expect(count?.n).toBe(0);
+    });
+  });
+
+  describe('A fixture snapshot is refused outside development', () => {
+    const post = (mode: 'fixture' | 'live', allow: string | undefined) => {
+      const body = snapshot([found('Bella', 'bella-2')]);
+      body.source.mode = mode;
+      return api(`/v1/ingest/rescues/${cardiff.id}/snapshots`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}`, 'idempotency-key': crypto.randomUUID() },
+        body: JSON.stringify(body),
+      }, { ALLOW_FIXTURE_SNAPSHOTS: allow });
+    };
+    it.each([undefined, '', 'false'])('ALLOW_FIXTURE_SNAPSHOTS=%s', async (allow) => {
+      const res = await post('fixture', allow);
+      expect(res.status).toBe(400);
+      const problem = await json<Problem>(res);
+      expect(problem.errorCode).toBe('validation_failed');
+      expect(problem.errors?.map((e) => e.path)).toEqual(['source.mode']);
+      for (const table of ['dogs', 'snapshots']) {
+        const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{ n: number }>();
+        expect(count?.n).toBe(0);
+      }
+    });
+    it('a live snapshot is accepted', async () => {
+      expect((await post('live', undefined)).status).toBe(200);
+    });
+    it('the deployed configuration does not allow fixtures', () => {
+      expect(env.TEST_DEPLOYED_VARS).toHaveProperty('API_VERSION');
+      expect(env.TEST_DEPLOYED_VARS).not.toHaveProperty('ALLOW_FIXTURE_SNAPSHOTS');
     });
   });
 
