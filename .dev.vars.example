@@ -1,2 +1,4 @@
 # Copy to .dev.vars for `pnpm dev`. In production set with `wrangler secret put FINDER_TOKEN`.
 FINDER_TOKEN=local-dev-finder-token-change-me
+# Accept the finder's fixture snapshots, which describe invented dogs. Never set this in production.
+ALLOW_FIXTURE_SNAPSHOTS=true
