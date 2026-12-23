@@ -40,7 +40,6 @@ export function toRescue(row: RescueWithCount): Rescue {
   return {
     id: row.id,
     name: row.name,
-    type: row.type,
     region: row.region,
     website: row.website,
     phone: row.phone,

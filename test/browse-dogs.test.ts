@@ -13,7 +13,7 @@ import {
   type Rescue,
   type RescuePage,
 } from '@dogadopt/contracts';
-import { api, dateOnly, daysAgo, insertDog, insertRescue, json, rescueByName, setCoordinates } from './helpers.js';
+import { api, dateOnly, daysAgo, insertDog, insertRescue, json, repo, rescueByName, setCoordinates } from './helpers.js';
 import type { RescueRow } from '../src/types.js';
 
 let cardiff: RescueRow;
@@ -134,6 +134,21 @@ describe('Browsing dogs and rescues', () => {
     expect((await json<Dog>(await api(`/v1/dogs/${dog.id}`))).age).toBe('Young');
     expect(names(await listDogs('age=Young'))).toEqual(['Birthday', 'Max']);
     expect(names(await listDogs('age=Senior'))).toEqual(['Dot']);
+  });
+
+  it('The age filter changes category on the birthday, as the age shown does', async () => {
+    const id = async (day: number) => (await insertDog(cardiff, { name: `Born ${day}`, birthYear: 2025, birthMonth: 10, birthDay: day })).id;
+    const [yesterday, today, tomorrow] = [await id(18), await id(19), await id(20)];
+    const now = new Date('2026-10-19T00:00:00Z');
+    const born = async (age: string) => (await repo().listDogs({ statuses: ['available'], age, rescueId: cardiff.id }, now, { page: 1, pageSize: 100 })).items.filter((d) => d.birth_year === 2025).map((d) => d.id).sort();
+    expect(await born('Young')).toEqual([yesterday, today].sort());
+    expect(await born('Puppy')).toEqual([tomorrow]);
+    for (const [birthYear, before, from] of [[2023, 'Young', 'Adult'], [2018, 'Adult', 'Senior']] as const) {
+      const dog = await insertDog(cardiff, { name: `Born ${birthYear}`, birthYear, birthMonth: 10, birthDay: 19 });
+      const ages = async (at: string, age: string) => (await repo().listDogs({ statuses: ['available'], age, rescueId: cardiff.id }, new Date(at), { page: 1, pageSize: 100 })).items.some((d) => d.id === dog.id);
+      expect(await ages('2026-10-18T23:59:59Z', before)).toBe(true);
+      expect(await ages('2026-10-19T00:00:00Z', from)).toBe(true);
+    }
   });
 
   it('Rescues list with their enquirable dog count', async () => {

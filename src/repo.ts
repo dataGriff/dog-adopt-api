@@ -53,7 +53,28 @@ export interface StatusEventRow {
   effective_at: string;
 }
 
+/**
+ * How long a pending snapshot may go without a write before a retry may take
+ * it over. Every write renews the claim, so this only has to outlast one
+ * write, and it must stay well inside the finder's retry window.
+ */
+export const CLAIM_EXPIRY_MS = 2 * 60 * 1000;
+
+/** The snapshot was taken over by another attempt, so this one must stop writing. */
+export class ClaimLostError extends Error {
+  constructor(snapshotId: string) {
+    super(`Snapshot ${snapshotId} was taken over by another attempt`);
+    this.name = 'ClaimLostError';
+  }
+}
+
 export type SnapshotStatus = 'pending' | 'done' | 'failed';
+
+/** Identifies one attempt at a snapshot: the row's key and the id this attempt gave it. */
+export interface SnapshotClaim {
+  snapshotId: string;
+  idempotencyKey: string;
+}
 
 export interface SnapshotRow {
   id: string;
@@ -72,11 +93,14 @@ const DISTANCE_SQL = `CASE WHEN r.latitude IS NULL OR r.longitude IS NULL THEN N
   ))) END`;
 const distanceParams = (lat: number, lng: number) => [lat, lat, lat, lng, lng];
 
+/** The dog's nth birthday as YYYY-MM-DD, which compares with today's date as text. */
+const birthdaySql = (years: number) => `printf('%04d-%02d-%02d', d.birth_year + ${years}, COALESCE(d.birth_month, 7), COALESCE(d.birth_day, 1))`;
+/** ageCategoryFromBirth in SQL. Takes today's UTC date (YYYY-MM-DD) three times. */
 const EFFECTIVE_AGE_SQL = `CASE WHEN d.birth_year IS NULL THEN d.age ELSE
   CASE
-    WHEN (julianday(?) - julianday(printf('%04d-%02d-%02d', d.birth_year, COALESCE(d.birth_month, 7), COALESCE(d.birth_day, 1)))) / 365.25 < 1 THEN 'Puppy'
-    WHEN (julianday(?) - julianday(printf('%04d-%02d-%02d', d.birth_year, COALESCE(d.birth_month, 7), COALESCE(d.birth_day, 1)))) / 365.25 < 3 THEN 'Young'
-    WHEN (julianday(?) - julianday(printf('%04d-%02d-%02d', d.birth_year, COALESCE(d.birth_month, 7), COALESCE(d.birth_day, 1)))) / 365.25 < 8 THEN 'Adult'
+    WHEN ? < ${birthdaySql(1)} THEN 'Puppy'
+    WHEN ? < ${birthdaySql(3)} THEN 'Young'
+    WHEN ? < ${birthdaySql(8)} THEN 'Adult'
     ELSE 'Senior'
   END END`;
 
@@ -168,7 +192,7 @@ export class Repo {
     params.push(...f.statuses);
     if (f.size) { where.push('d.size = ?'); params.push(f.size); }
     if (f.gender) { where.push('d.gender = ?'); params.push(f.gender); }
-    if (f.age) { where.push(`(${EFFECTIVE_AGE_SQL}) = ?`); const iso = now.toISOString(); params.push(iso, iso, iso, f.age); }
+    if (f.age) { where.push(`(${EFFECTIVE_AGE_SQL}) = ?`); const today = now.toISOString().slice(0, 10); params.push(today, today, today, f.age); }
     if (f.rescueId) { where.push('d.rescue_id = ?'); params.push(f.rescueId); }
     if (f.region) { where.push('r.region = ?'); params.push(f.region); }
     if (f.goodWithKids !== undefined) { where.push('d.good_with_kids = ?'); params.push(f.goodWithKids ? 1 : 0); }
@@ -261,8 +285,10 @@ export class Repo {
   /**
    * Claims an Idempotency-Key before any dog is written, so two deliveries
    * of the same snapshot cannot both apply it. Returns `claimed` when this
-   * call now owns the key (a fresh key, or a failed earlier attempt with the
-   * same body being retried); otherwise the row that holds it.
+   * call now owns the key (a fresh key, or an earlier attempt with the same
+   * body that failed or was abandoned); otherwise the row that holds it.
+   * Taking over gives the row a new id, which stops the earlier attempt from
+   * writing anything more should it still be alive (see `renewClaim`).
    */
   async claimSnapshot(row: { id: string; rescueId: string; idempotencyKey: string; bodyHash: string; capturedAt: string; processedAt: string; adapter: string; mode: string; complete: boolean }): Promise<{ claimed: true } | { claimed: false; existing: SnapshotRow }> {
     const insert = await this.db
@@ -271,11 +297,12 @@ export class Repo {
       .run();
     if (insert.meta.changes === 1) return { claimed: true };
 
-    // A failed attempt with the same body may be retried: take the row over atomically.
+    // A failed or abandoned attempt with the same body may be retried: take the row over atomically.
+    const expiredBefore = new Date(Date.parse(row.processedAt) - CLAIM_EXPIRY_MS).toISOString();
     const retry = await this.db
       .prepare(`UPDATE snapshots SET id = ?, captured_at = ?, processed_at = ?, adapter = ?, mode = ?, complete = ?, status = 'pending', result = NULL
-        WHERE idempotency_key = ? AND rescue_id = ? AND body_hash = ? AND status = 'failed'`)
-      .bind(row.id, row.capturedAt, row.processedAt, row.adapter, row.mode, row.complete ? 1 : 0, row.idempotencyKey, row.rescueId, row.bodyHash)
+        WHERE idempotency_key = ? AND rescue_id = ? AND body_hash = ? AND (status = 'failed' OR (status = 'pending' AND processed_at < ?))`)
+      .bind(row.id, row.capturedAt, row.processedAt, row.adapter, row.mode, row.complete ? 1 : 0, row.idempotencyKey, row.rescueId, row.bodyHash, expiredBefore)
       .run();
     if (retry.meta.changes === 1) return { claimed: true };
 
@@ -285,7 +312,29 @@ export class Repo {
   }
 
   async finishSnapshot(id: string, processedAt: string, result: SnapshotResult): Promise<void> {
-    await this.db.prepare(`UPDATE snapshots SET status = 'done', processed_at = ?, result = ? WHERE id = ?`).bind(processedAt, JSON.stringify(result), id).run();
+    const done = await this.db.prepare(`UPDATE snapshots SET status = 'done', processed_at = ?, result = ? WHERE id = ?`).bind(processedAt, JSON.stringify(result), id).run();
+    if (done.meta.changes === 0) throw new ClaimLostError(id);
+  }
+
+  /**
+   * Goes first in every batch that writes for a snapshot. Records that the
+   * attempt is alive, and if another attempt has taken the snapshot over it
+   * sets a NOT NULL column to null, which fails and rolls back the batch.
+   */
+  private renewClaim(claim: SnapshotClaim): D1PreparedStatement {
+    return this.db
+      .prepare('UPDATE snapshots SET processed_at = CASE WHEN id = ? THEN ? END WHERE idempotency_key = ?')
+      .bind(claim.snapshotId, new Date().toISOString(), claim.idempotencyKey);
+  }
+
+  /** Runs a batch under the claim. Throws ClaimLostError when the claim is gone, the original error otherwise. */
+  private async batchUnderClaim(claim: SnapshotClaim, stmts: D1PreparedStatement[]): Promise<void> {
+    try {
+      await this.db.batch([this.renewClaim(claim), ...stmts]);
+    } catch (err) {
+      if ((await this.snapshotByKey(claim.idempotencyKey))?.id !== claim.snapshotId) throw new ClaimLostError(claim.snapshotId);
+      throw err;
+    }
   }
 
   async failSnapshot(id: string): Promise<void> {
@@ -295,9 +344,10 @@ export class Repo {
   /**
    * Applies a reconciliation plan. Each created or updated dog is its own
    * batch so one failure rejects that dog alone; touches and withdrawals go
-   * in a final batch whose failure propagates to the caller.
+   * in a final batch whose failure propagates to the caller. Losing the
+   * claim stops the whole plan.
    */
-  async applyPlan(plan: ReconcilePlan, ctx: { rescueId: string; snapshotId: string; capturedAt: string; now: string }): Promise<{ rejected: { externalId: string; reason: string }[]; failedDogIds: Set<string> }> {
+  async applyPlan(plan: ReconcilePlan, ctx: SnapshotClaim & { rescueId: string; capturedAt: string; now: string }): Promise<{ rejected: { externalId: string; reason: string }[]; failedDogIds: Set<string> }> {
     const rejected = [...plan.rejected];
     const failedDogIds = new Set<string>();
 
@@ -314,8 +364,9 @@ export class Repo {
         this.statusEventInsert(c.id, ctx.rescueId, c.fields.status, ctx.capturedAt, ctx.snapshotId),
       ];
       try {
-        await this.db.batch(stmts);
+        await this.batchUnderClaim(ctx, stmts);
       } catch (err) {
+        if (err instanceof ClaimLostError) throw err;
         rejected.push({ externalId: c.externalId, reason: errorMessage(err) });
         failedDogIds.add(c.id);
       }
@@ -335,8 +386,9 @@ export class Repo {
         ...(u.statusChanged ? [this.statusEventInsert(u.id, ctx.rescueId, u.fields.status, ctx.capturedAt, ctx.snapshotId)] : []),
       ];
       try {
-        await this.db.batch(stmts);
+        await this.batchUnderClaim(ctx, stmts);
       } catch (err) {
+        if (err instanceof ClaimLostError) throw err;
         rejected.push({ externalId: u.externalId, reason: errorMessage(err) });
         failedDogIds.add(u.id);
       }
@@ -350,7 +402,7 @@ export class Repo {
       tail.push(this.db.prepare(`UPDATE dogs SET status = 'withdrawn', updated_at = ? WHERE id = ?`).bind(ctx.now, w.id));
       tail.push(this.statusEventInsert(w.id, ctx.rescueId, 'withdrawn', ctx.capturedAt, ctx.snapshotId));
     }
-    if (tail.length) await this.db.batch(tail);
+    if (tail.length) await this.batchUnderClaim(ctx, tail);
 
     return { rejected, failedDogIds };
   }
@@ -383,9 +435,9 @@ export class Repo {
 
   async insertRescue(row: RescueRow): Promise<void> {
     await this.db
-      .prepare(`INSERT INTO rescues (id, name, type, region, website, phone, email, address, postcode, charity_number, contact_notes, latitude, longitude, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(row.id, row.name, row.type, row.region, row.website, row.phone, row.email, row.address, row.postcode, row.charity_number, row.contact_notes, row.latitude, row.longitude, row.created_at, row.updated_at)
+      .prepare(`INSERT INTO rescues (id, name, region, website, phone, email, address, postcode, charity_number, contact_notes, latitude, longitude, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(row.id, row.name, row.region, row.website, row.phone, row.email, row.address, row.postcode, row.charity_number, row.contact_notes, row.latitude, row.longitude, row.created_at, row.updated_at)
       .run();
   }
 }

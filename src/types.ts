@@ -30,7 +30,6 @@ export interface DogRow {
 export interface RescueRow {
   id: string;
   name: string;
-  type: 'Full' | 'Provisional';
   region: string;
   website: string | null;
   phone: string | null;

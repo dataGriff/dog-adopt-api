@@ -26,6 +26,7 @@ migrations/
   0001_schema.sql
   0002_seed_reference_data.sql   placeholder; the seed moved to seed/ (see below)
   0003_snapshot_status.sql       snapshots claim their Idempotency-Key before any write
+  0004_drop_rescue_type.sql      rescues no longer have a type
 seed/reference-data.sql          idempotent rescues, breeds and synonyms, generated from the contracts' seed data
 scripts/build-seed.mjs
 test/             contract, reconcile, browse-dogs (feature), ingest-snapshot (feature), ingest-ordering, reports-range
@@ -80,7 +81,7 @@ pnpm test
 - `test/contract.test.ts`: every operationId in the OpenAPI has a route, and nothing undeclared is routed.
 - `test/browse-dogs.test.ts` and `test/ingest-snapshot.test.ts`: one test per scenario in the feature files, with every 200 response body validated against the generated response schema.
 - `test/reconcile.test.ts`: the pure reconciliation plan.
-- `test/ingest-ordering.test.ts`: UTC-offset timestamps are normalised, out-of-order snapshots never regress a dog, and the Idempotency-Key is claimed before any write (a failed attempt is re-processed, an in-flight one answers 409).
+- `test/ingest-ordering.test.ts`: UTC-offset timestamps are normalised, out-of-order snapshots never regress a dog, and the Idempotency-Key is claimed before any write (a failed attempt is re-processed, an in-flight one answers 503, an abandoned one is taken over).
 - `test/reports-range.test.ts`: the daily availability report covers at most 366 days.
 
 ## Reference data
@@ -107,7 +108,8 @@ Secrets (`wrangler secret put`):
 ## Ingest guarantees
 
 - `capturedAt` may carry any UTC offset; it is normalised to a `Z` ISO string before anything is hashed, stored or compared.
-- The `Idempotency-Key` is claimed in the `snapshots` table before any dog is written. A replay with the same body returns the stored result; a different body is a 409; a key still in flight is a 409 asking to retry; a key whose attempt failed is re-processed.
+- The `Idempotency-Key` is claimed in the `snapshots` table before any dog is written. A replay with the same body returns the stored result; a different body is a 409; a key still in flight is a 503 asking to retry; a key whose attempt failed is re-processed. Every write renews the claim, so a claim with no write for two minutes belongs to an attempt that died, and the next retry takes it over. An attempt that lost its claim cannot write anything more.
+- An attempt that dies part way sends no dog events for what it had stored, and the retry sees those dogs as unchanged. D1 is right; the event stream misses them.
 - A snapshot older than a dog's `lastSeenAt` (an out-of-order delivery) changes nothing for that dog and emits no event.
 - Distance ordering, radius filtering and paging for `lat`/`lng` queries run in SQL, so a page costs a page.
 

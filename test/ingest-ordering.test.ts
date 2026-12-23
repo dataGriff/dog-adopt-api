@@ -3,8 +3,10 @@
 // with at-least-once, unordered delivery relies on.
 import { beforeEach, describe, expect, it } from 'vitest';
 import { env } from 'cloudflare:test';
-import { canonicalJson, sha256Hex, type Problem } from '@dogadopt/contracts';
-import { dogByExternalId, fakeQueue, found, ingest, ingestOk, insertDog, json, rescueByName, snapshot } from './helpers.js';
+import { canonicalJson, sha256Hex, type Problem, type SnapshotResult } from '@dogadopt/contracts';
+import { dogByExternalId, fakeQueue, found, ingest, ingestOk, insertDog, json, repo, rescueByName, snapshot } from './helpers.js';
+import { reconcile } from '../src/reconcile.js';
+import { CLAIM_EXPIRY_MS, ClaimLostError } from '../src/repo.js';
 import type { RescueRow } from '../src/types.js';
 
 let cardiff: RescueRow;
@@ -98,8 +100,10 @@ describe('Idempotency-Key is claimed before any dog is written', () => {
     await env.DB.prepare(`INSERT INTO snapshots (id, rescue_id, idempotency_key, body_hash, captured_at, processed_at, adapter, mode, complete, status, result) VALUES (?, ?, 'pending-key', ?, ?, ?, 'cardiff-dogs-home', 'fixture', 1, 'pending', NULL)`)
       .bind(crypto.randomUUID(), cardiff.id, hash, parsed.capturedAt, parsed.capturedAt).run();
     const res = await ingest(cardiff.id, body, { key: 'pending-key' });
-    expect(res.status).toBe(409);
-    expect((await json<Problem>(res)).detail).toMatch(/still being processed/);
+    expect(res.status).toBe(503);
+    const problem = await json<Problem>(res);
+    expect(problem.errorCode).toBe('snapshot_in_progress');
+    expect(problem.detail).toMatch(/still being processed/);
     const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM dogs').first<{ n: number }>();
     expect(count?.n).toBe(0);
   });
@@ -119,5 +123,51 @@ describe('Idempotency-Key is claimed before any dog is written', () => {
       await env.DB.prepare('ALTER TABLE dog_status_events_broken RENAME TO dog_status_events').run();
       await env.DB.prepare('CREATE INDEX idx_dog_status_events_dog ON dog_status_events (dog_id, effective_at)').run();
     }
+  });
+
+  it('An abandoned attempt is taken over: every dog once, no duplicate status events', async () => {
+    const body = snapshot([found('Bella', 'bella-2'), found('Max', 'max-7')], { capturedAt: '2026-10-19T08:00:00.000Z' });
+    const abandoned = await ingestOk(cardiff.id, body, { key: 'abandoned-key' });
+    // Rewind to an attempt that stored Bella, then died before Max and without recording a result.
+    const max = await dogByExternalId(cardiff.id, 'max-7');
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM dog_status_events WHERE dog_id = ?').bind(max.id),
+      env.DB.prepare('DELETE FROM dog_breeds WHERE dog_id = ?').bind(max.id),
+      env.DB.prepare('DELETE FROM dogs WHERE id = ?').bind(max.id),
+    ]);
+    const lastWrite = (msAgo: number) =>
+      env.DB.prepare(`UPDATE snapshots SET status = 'pending', result = NULL, processed_at = ? WHERE idempotency_key = 'abandoned-key'`).bind(new Date(Date.now() - msAgo).toISOString()).run();
+
+    await lastWrite(CLAIM_EXPIRY_MS - 30_000);
+    expect((await ingest(cardiff.id, body, { key: 'abandoned-key' })).status).toBe(503);
+
+    await lastWrite(CLAIM_EXPIRY_MS + 1_000);
+    const result = await ingestOk(cardiff.id, body, { key: 'abandoned-key' });
+    expect(result.snapshotId).not.toBe(abandoned.snapshotId);
+    expect(result.counts).toMatchObject({ received: 2, created: 1, unchanged: 1, rejected: 0 });
+    for (const id of ['bella-2', 'max-7']) expect(await statusEvents((await dogByExternalId(cardiff.id, id)).id)).toHaveLength(1);
+    expect(await ingestOk(cardiff.id, body, { key: 'abandoned-key' })).toEqual(result);
+  });
+
+  it('A slow attempt that has been taken over writes nothing more', async () => {
+    const claim = { rescueId: cardiff.id, idempotencyKey: 'slow-key-1', bodyHash: 'hash', capturedAt: '2026-10-19T08:00:00.000Z', adapter: 'cardiff-dogs-home', mode: 'fixture', complete: true };
+    const started = Date.now() - CLAIM_EXPIRY_MS - 1_000;
+    const slow = crypto.randomUUID();
+    const takeover = crypto.randomUUID();
+    expect(await repo().claimSnapshot({ ...claim, id: slow, processedAt: new Date(started).toISOString() })).toEqual({ claimed: true });
+    expect(await repo().claimSnapshot({ ...claim, id: takeover, processedAt: new Date().toISOString() })).toEqual({ claimed: true });
+
+    const input = { rescueId: cardiff.id, snapshotId: slow, snapshot: snapshot([found('Bella', 'bella-2')], { capturedAt: claim.capturedAt }), existing: [], breeds: await repo().breedResolver(), newId: () => crypto.randomUUID(), now: new Date() };
+    const ctx = { rescueId: cardiff.id, idempotencyKey: claim.idempotencyKey, capturedAt: claim.capturedAt, now: new Date().toISOString() };
+    await expect(repo().applyPlan(reconcile(input), { ...ctx, snapshotId: slow })).rejects.toThrow(ClaimLostError);
+    await expect(repo().finishSnapshot(slow, ctx.now, {} as SnapshotResult)).rejects.toThrow(ClaimLostError);
+    await repo().failSnapshot(slow);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM dogs').first()).toEqual({ n: 0 });
+    expect(await env.DB.prepare(`SELECT id, status FROM snapshots WHERE idempotency_key = 'slow-key-1'`).first()).toEqual({ id: takeover, status: 'pending' });
+
+    // The attempt that holds the claim can still write, and each write renews it.
+    await env.DB.prepare(`UPDATE snapshots SET processed_at = ? WHERE id = ?`).bind(new Date(started).toISOString(), takeover).run();
+    expect(await repo().applyPlan(reconcile({ ...input, snapshotId: takeover }), { ...ctx, snapshotId: takeover })).toMatchObject({ rejected: [] });
+    expect(await repo().claimSnapshot({ ...claim, id: crypto.randomUUID(), processedAt: new Date().toISOString() })).toMatchObject({ claimed: false });
   });
 });
